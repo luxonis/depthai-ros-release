@@ -164,7 +164,7 @@ tracks:
     ros_distro: kilted
     vcs_type: git
     vcs_uri: https://github.com/luxonis/depthai-ros.git
-    version: 3.3.0
+    version: :{auto}
   lyrical:
     actions:
     - bloom-export-upstream :{vcs_local_uri} :{vcs_type} --tag :{release_tag} --display-uri
