@@ -5,6 +5,7 @@ from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
+    GroupAction,
     OpaqueFunction,
 )
 from launch.conditions import IfCondition
@@ -63,6 +64,13 @@ def launch_setup(context, *args, **kwargs):
     cam_yaw = LaunchConfiguration("cam_yaw", default="0.0")
     use_composition = LaunchConfiguration("rsp_use_composition", default="true")
     imu_from_descr = LaunchConfiguration("imu_from_descr", default="false")
+    imu_sensor = LaunchConfiguration("imu_sensor", default="")
+    imu_frame = LaunchConfiguration("imu_frame", default="auto")
+    pose_source = LaunchConfiguration("pose_source", default="legacy")
+    model_selection = LaunchConfiguration("model_selection", default="auto")
+    fallback_model = LaunchConfiguration("fallback_model", default="")
+    mesh_model = LaunchConfiguration("mesh_model", default="")
+    legacy_frame_aliases = LaunchConfiguration("legacy_frame_aliases", default="true")
     publish_tf_from_calibration = LaunchConfiguration(
         "publish_tf_from_calibration", default="true"
     )
@@ -73,6 +81,7 @@ def launch_setup(context, *args, **kwargs):
     pointcloud_enable = LaunchConfiguration("pointcloud.enable", default="false")
     namespace = LaunchConfiguration("namespace", default="").perform(context)
     name = LaunchConfiguration("name").perform(context)
+    tf_prefix = LaunchConfiguration("tf_prefix").perform(context)
 
     # If RealSense compatibility is enabled, we need to override some parameters, topics and node names
     parameter_overrides = {}
@@ -125,10 +134,10 @@ def launch_setup(context, *args, **kwargs):
                 "i_height": int(depth_profile[1]),
                 "i_fps": float(depth_profile[2]),
                 "i_left_rect_publish_topic": is_launch_config_true(
-                    context, "enable_infra1"
+                    context, "enable_infra2"
                 ),
                 "i_right_rect_publish_topic": is_launch_config_true(
-                    context, "enable_infra2"
+                    context, "enable_infra1"
                 ),
             },
             "infra1": {
@@ -145,13 +154,15 @@ def launch_setup(context, *args, **kwargs):
         if pointcloud_enable.perform(context) == "true":
             parameter_overrides["pipeline_gen"]["i_enable_rgbd"] = True
 
-    params = {}
+    tf_prefix = tf_prefix.strip("/") or name
+
+    params = {"driver": {"i_tf_prefix": tf_prefix}}
     if publish_tf_from_calibration.perform(context) == "true":
         cam_model = ""
         if override_cam_model.perform(context) == "true":
             cam_model = camera_model.perform(context)
-        params = {
-            "driver": {
+        params["driver"].update(
+            {
                 "i_publish_tf_from_calibration": True,
                 "i_tf_device_name": name,
                 "i_tf_device_model": cam_model,
@@ -164,14 +175,25 @@ def launch_setup(context, *args, **kwargs):
                 "i_tf_cam_pitch": cam_pitch.perform(context),
                 "i_tf_cam_yaw": cam_yaw.perform(context),
                 "i_tf_imu_from_descr": imu_from_descr.perform(context),
+                "i_tf_imu_sensor": imu_sensor.perform(context),
+                "i_tf_imu_frame": imu_frame.perform(context),
+                "i_tf_pose_source": pose_source.perform(context),
+                "i_tf_model_selection": model_selection.perform(context),
+                "i_tf_fallback_model": fallback_model.perform(context),
+                "i_tf_mesh_model": mesh_model.perform(context),
+                "i_tf_legacy_frame_aliases": legacy_frame_aliases.perform(context),
             }
-        }
+        )
     else:
-        params = {"driver": {"i_publish_tf_from_calibration": False}}
+        params["driver"]["i_publish_tf_from_calibration"] = False
     if pointcloud_enable.perform(context) == "true":
         params["pipeline_gen"] = {"i_enable_rgbd": True}
 
     launch_prefix = setup_launch_prefix(context)
+    # Default IMU reports use optical/RDF axes, as in TFPublisher::prepareXacroArgs.
+    resolved_imu_frame = imu_frame.perform(context)
+    if resolved_imu_frame == "auto":
+        resolved_imu_frame = "optical"
 
     return [
         Node(
@@ -182,27 +204,40 @@ def launch_setup(context, *args, **kwargs):
             output="log",
             arguments=["-d", LaunchConfiguration("rviz_config")],
         ),
-        IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(
-                os.path.join(urdf_launch_dir, "urdf_launch.py")
+        # Description arguments must not become defaults for the next camera.
+        GroupAction(actions=[
+            IncludeLaunchDescription(
+                PythonLaunchDescriptionSource(
+                    os.path.join(urdf_launch_dir, "urdf_launch.py")
+                ),
+                launch_arguments={
+                    "namespace": namespace,
+                    "rsp_name": name,
+                    "tf_prefix": tf_prefix,
+                    "camera_model": camera_model,
+                    "base_frame": name,
+                    "parent_frame": parent_frame,
+                    "cam_pos_x": cam_pos_x,
+                    "cam_pos_y": cam_pos_y,
+                    "cam_pos_z": cam_pos_z,
+                    "cam_roll": cam_roll,
+                    "cam_pitch": cam_pitch,
+                    "cam_yaw": cam_yaw,
+                    "use_composition": use_composition,
+                    "use_base_descr": publish_tf_from_calibration,
+                    # Defer IMU selection until the device is connected in calibration mode.
+                    "has_imu": "false" if publish_tf_from_calibration.perform(context) == "true" else "auto",
+                    "imu_sensor": "" if publish_tf_from_calibration.perform(context) == "true" else imu_sensor,
+                    "imu_frame": resolved_imu_frame,
+                    "pose_source": pose_source,
+                    "model_selection": model_selection,
+                    "fallback_model": fallback_model,
+                    "mesh_model": mesh_model,
+                    "legacy_frame_aliases": legacy_frame_aliases,
+                    "rs_compat": rs_compat,
+                }.items(),
             ),
-            launch_arguments={
-                "namespace": namespace,
-                "tf_prefix": name,
-                "camera_model": camera_model,
-                "base_frame": name,
-                "parent_frame": parent_frame,
-                "cam_pos_x": cam_pos_x,
-                "cam_pos_y": cam_pos_y,
-                "cam_pos_z": cam_pos_z,
-                "cam_roll": cam_roll,
-                "cam_pitch": cam_pitch,
-                "cam_yaw": cam_yaw,
-                "use_composition": use_composition,
-                "use_base_descr": publish_tf_from_calibration,
-                "rs_compat": rs_compat,
-            }.items(),
-        ),
+        ], scoped=True),
         ComposableNodeContainer(
             name=f"{name}_container",
             namespace=namespace,
@@ -234,6 +269,11 @@ def generate_launch_description():
 
     declared_arguments = [
         DeclareLaunchArgument("name", default_value="oak"),
+        DeclareLaunchArgument(
+            "tf_prefix",
+            default_value="",
+            description="Prefix for camera-related TF frames. Defaults to the resolved node name.",
+        ),
         DeclareLaunchArgument("namespace", default_value=""),
         DeclareLaunchArgument("parent_frame", default_value="oak_parent_frame"),
         DeclareLaunchArgument("camera_model", default_value="OAK-D-PRO"),
@@ -258,6 +298,13 @@ def generate_launch_description():
             default_value="true",
             description="Enables TF publishing from camera calibration file.",
         ),
+        DeclareLaunchArgument("imu_sensor", default_value="", description="IMU key or chip name; detected from hardware in calibration TF mode."),
+        DeclareLaunchArgument("pose_source", default_value="legacy"),
+        DeclareLaunchArgument("model_selection", default_value="auto"),
+        DeclareLaunchArgument("fallback_model", default_value=""),
+        DeclareLaunchArgument("mesh_model", default_value=""),
+        DeclareLaunchArgument("legacy_frame_aliases", default_value="true"),
+        DeclareLaunchArgument("imu_frame", default_value="auto", choices=["auto", "optical", "native"]),
         DeclareLaunchArgument(
             "imu_from_descr",
             default_value="false",

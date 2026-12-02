@@ -1,13 +1,20 @@
 #include "depthai_ros_driver/dai_nodes/sensors/img_pub.hpp"
 
+#include <mutex>
+#include <optional>
 #include <rclcpp/logging.hpp>
+#include <stdexcept>
 
 #include "camera_info_manager/camera_info_manager.hpp"
 #include "depthai/device/Device.hpp"
 #include "depthai/pipeline/Pipeline.hpp"
+#include "depthai/pipeline/node/ImageManip.hpp"
+#include "depthai/pipeline/node/Script.hpp"
 #include "depthai/pipeline/node/VideoEncoder.hpp"
 #include "depthai/properties/VideoEncoderProperties.hpp"
 #include "depthai_bridge/ImageConverter.hpp"
+#include "depthai_bridge/OutputRotation.hpp"
+#include "depthai_ros_driver/dai_nodes/sensors/output_rotation.hpp"
 #include "depthai_ros_driver/dai_nodes/sensors/sensor_helpers.hpp"
 #include "depthai_ros_driver/utils.hpp"
 #include "ffmpeg_image_transport_msgs/msg/ffmpeg_packet.hpp"
@@ -17,22 +24,105 @@
 namespace depthai_ros_driver {
 namespace dai_nodes {
 namespace sensor_helpers {
+
 ImagePublisher::ImagePublisher(std::shared_ptr<rclcpp::Node> node,
                                std::shared_ptr<dai::Pipeline> pipeline,
                                const std::string& qName,
                                dai::Node::Output* out,
                                bool synced,
                                bool ipcEnabled,
-                               const utils::VideoEncoderConfig& encoderConfig)
-    : node(node), encConfig(encoderConfig), out(out), qName(qName), ipcEnabled(ipcEnabled), synced(synced) {
+                               const utils::VideoEncoderConfig& encoderConfig,
+                               std::shared_ptr<OutputRotation> inputRotation,
+                               bool sensorRotated,
+                               bool inputIsNV12)
+    : node(node),
+      rotation(inputRotation),
+      inputRotated(bool(inputRotation)),
+      sensorRotated(sensorRotated),
+      encConfig(encoderConfig),
+      out(out),
+      qName(qName),
+      ipcEnabled(ipcEnabled),
+      synced(synced) {
+    const int degrees = node->get_parameter_or<int>("driver.i_output_rotation_deg", 0);
+    if(degrees && !inputRotated && !sensorRotated) {
+        rotation = std::make_shared<OutputRotation>(pipeline, *out, degrees);
+        // A slow publication branch must not exhaust the native camera/depth pool.
+        rotation->input().setBlocking(false);
+        rotation->input().setMaxSize(1);
+        this->out = &rotation->out();
+    }
     if(encoderConfig.enabled) {
         encoder = createEncoder(pipeline, encoderConfig);
-        this->out->link(encoder->input);
+        if(pipeline->getDefaultDevice()->getPlatform() == dai::Platform::RVC4 && (!inputIsNV12 || rotation)) {
+            // RVC4's encoder accepts NV12 only, including for MJPEG. Rectified
+            // images and disparity need conversion; keep it on the
+            // encoding branch so raw consumers retain their original format.
+            // Already-NV12 camera output bypasses this buffer, since full-resolution
+            // requests do not use the configured publisher width and height.
+            encoderInput = pipeline->create<dai::node::ImageManip>();
+            encoderInput->setRunOnHost(false);
+            encoderInput->initialConfig->setFrameType(dai::ImgFrame::Type::NV12);
+            this->out->link(encoderInput->inputImage);
+            encoderInput->out.link(encoder->input);
+        } else {
+            this->out->link(encoder->input);
+        }
     }
 }
 void ImagePublisher::setup(std::shared_ptr<dai::Device> device, const utils::ImgConverterConfig& convConf, const utils::ImgPublisherConfig& pubConf) {
+    if(encConfig.enabled && !pubConf.publishCompressed && encConfig.profile != dai::VideoEncoderProperties::Profile::MJPEG) {
+        throw std::invalid_argument("Raw decoding of H264/H265 is unsupported; set i_publish_compressed=true or use MJPEG");
+    }
     convConfig = convConf;
     pubConfig = pubConf;
+    if(encoderInput) encoderInput->setMaxOutputFrameSize(pubConfig.width * pubConfig.height * 3);
+    if(encoderInput && convConfig.isStereo && !disparityInput) {
+        // RVC4 StereoDepth emits Q6 RAW16 disparity even with subpixel disabled.
+        // ImageManip cannot convert RAW16 to NV12. Normalize only the encoding
+        // branch; raw consumers must retain the native disparity and metadata.
+        disparityInput = encoderInput->getParentPipeline().create<dai::node::Script>();
+        disparityInput->inputs["in"].setBlocking(false);
+        disparityInput->inputs["in"].setMaxSize(1);
+        disparityInput->setScript(R"(
+# Saturate any disparity above the 8-bit transport range.
+clamp = bytes(0 if high < 64 else 255 for high in range(256))
+while True:
+    frame = node.io['in'].get()
+    if frame.getType() != ImgFrame.Type.RAW16:
+        node.io['out'].send(frame)
+        continue
+    width, height = frame.getWidth(), frame.getHeight()
+    stride = frame.getStride()
+    source = bytes(frame.getData())[:stride * height]
+    # Shift all little-endian words in native code, then take each low byte.
+    # Bits crossing a word boundary land in the discarded high byte. This
+    # avoids a Python loop over every pixel on the device.
+    shifted = (int.from_bytes(source, 'little') >> 6).to_bytes(len(source), 'little')[::2]
+    overflow = source[1::2].translate(clamp)
+    data = (int.from_bytes(shifted, 'little') | int.from_bytes(overflow, 'little')).to_bytes(len(shifted), 'little')
+    if stride != width * 2:
+        data = b''.join(data[y * (stride // 2):y * (stride // 2) + width] for y in range(height))
+    result = ImgFrame(width * height)
+    result.setMetadata(frame)
+    result.setWidth(width)
+    result.setHeight(height)
+    result.setStride(width)
+    result.setType(ImgFrame.Type.GRAY8)
+    result.setData(data)
+    node.io['out'].send(result)
+)");
+        out->unlink(encoderInput->inputImage);
+        out->link(disparityInput->inputs["in"]);
+        disparityInput->outputs["out"].link(encoderInput->inputImage);
+    }
+    if(rotation) {
+        const int encoderHeightMultiple =
+            encoder && device->getPlatform() == dai::Platform::RVC2 ? (encConfig.profile == dai::VideoEncoderProperties::Profile::MJPEG ? 2 : 8) : 0;
+        if(!inputRotated) rotation->configure(pubConfig.width, pubConfig.height, encoderHeightMultiple);
+        convConfig.tfPrefix = rotation->rotation.frame(convConfig.tfPrefix);
+    }
+    if(sensorRotated) convConfig.tfPrefix = depthai_bridge::OutputRotation(180).frame(convConfig.tfPrefix);
     createImageConverter(device);
     createInfoManager(device);
     if(pubConfig.topicName.empty()) {
@@ -120,11 +210,16 @@ void ImagePublisher::createInfoManager(std::shared_ptr<dai::Device> device) {
         auto info = sensor_helpers::getCalibInfo(node->get_logger(), converter, calHandler, pubConfig.socket, pubConfig.width, pubConfig.height);
         if(pubConfig.rectified) {
             std::fill(info.d.begin(), info.d.end(), 0.0);
-            info.r[0] = info.r[4] = info.r[8] = 1.0;
+            info.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
         }
         infoManager->setCameraInfo(info);
-    } else {
-        infoManager->loadCameraInfo(pubConfig.calibrationFile);
+    } else if(!infoManager->loadCameraInfo(pubConfig.calibrationFile)) {
+        throw std::runtime_error("Failed to load camera calibration for " + pubConfig.topicName + " from " + pubConfig.calibrationFile);
+    }
+    if(rotation || sensorRotated) {
+        auto info = infoManager->getCameraInfo();
+        if(pubConfig.undistorted) std::fill(info.d.begin(), info.d.end(), 0.0);
+        depthai_bridge::OutputRotation(node->get_parameter_or<int>("driver.i_output_rotation_deg", 0)).cameraInfo(info);
     }
 };
 ImagePublisher::~ImagePublisher() {
@@ -137,8 +232,14 @@ void ImagePublisher::closeQueue() {
         dataQ->close();
     }
 }
+void ImagePublisher::linkImage(dai::Node::Input& in) {
+    link(in);
+}
 void ImagePublisher::link(dai::Node::Input& in) {
     out->link(in);
+}
+void ImagePublisher::linkEncoded(dai::Node::Input& in) {
+    (encoder ? encoder->out : *out).link(in);
 }
 std::shared_ptr<dai::MessageQueue> ImagePublisher::getQueue() {
     return dataQ;
@@ -164,8 +265,7 @@ std::shared_ptr<Image> ImagePublisher::convertData(const std::shared_ptr<dai::AD
             info = infoManager->getCameraInfo();
         }
         if(pubConfig.publishCompressed) {
-            auto rawMsg = converter->toRosMsgRawPtr(daiImg, info);
-            info.header = rawMsg.header;
+            info.header = converter->getRosHeader(daiImg, convConfig.addExposureOffset, convConfig.expOffset);
             if(encConfig.profile == dai::VideoEncoderProperties::Profile::MJPEG) {
                 std::deque<sensor_msgs::msg::CompressedImage> deq;
                 converter->toRosCompressedMsg(daiImg, deq);
@@ -176,7 +276,14 @@ std::shared_ptr<Image> ImagePublisher::convertData(const std::shared_ptr<dai::AD
                 img->ffmpegPacket = std::make_unique<ffmpeg_image_transport_msgs::msg::FFMPEGPacket>(deq.front());
             }
         } else {
-            auto rawMsg = converter->toRosMsgRawPtr(daiImg, info);
+            auto rawMsg = [&]() {
+                if(rotation && convConfig.isStereo && pubConfig.calibrationFile.empty()) {
+                    auto decodeInfo = info;
+                    decodeInfo.p[0] = std::abs(info.k[rotation->rotation.swapsAxes() ? 3 : 0]);
+                    return converter->toRosMsgRawPtr(daiImg, decodeInfo);
+                }
+                return converter->toRosMsgRawPtr(daiImg, info);
+            }();
             info.header = rawMsg.header;
             sensor_msgs::msg::Image::UniquePtr msg = std::make_unique<sensor_msgs::msg::Image>(rawMsg);
             img->image = std::move(msg);
@@ -194,10 +301,32 @@ std::shared_ptr<Image> ImagePublisher::convertData(const std::shared_ptr<dai::AD
         img->image = std::move(msg);
     }
     if(pubConfig.rectified) {
-        info.r[0] = info.r[4] = info.r[8] = 1.0;
+        info.r = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
     }
     if(pubConfig.undistorted) {
         std::fill(info.d.begin(), info.d.end(), 0.0);
+    }
+    if(rotation || sensorRotated) {
+        const auto header = info.header;
+        info.header = std_msgs::msg::Header();
+        std::lock_guard<std::mutex> lock(rotatedInfoMutex);
+        if(!rotatedInfo || rotatedInfo->first != info) {
+            auto native = info;
+            if(sensorRotated) {
+                // Sensor readout orientation does not add an ImageManip homography.
+                // Rotate the per-frame calibration, retaining its crop/resize,
+                // distortion model and full coefficient vector (or custom file).
+                depthai_bridge::OutputRotation(180).cameraInfo(info);
+            } else {
+                rotation->cameraInfo(info, pubConfig.calibrationFile.empty());
+            }
+            rotatedInfo = std::make_pair(std::move(native), info);
+        } else {
+            info = rotatedInfo->second;
+        }
+        info.header = header;
+        // The image converter already uses the output frame.
+        info.header.frame_id = convConfig.tfPrefix;
     }
     sensor_msgs::msg::CameraInfo::UniquePtr infoMsg = std::make_unique<sensor_msgs::msg::CameraInfo>(info);
     img->info = std::move(infoMsg);
@@ -237,8 +366,12 @@ void ImagePublisher::publish(std::shared_ptr<Image> img, rclcpp::Time timestamp)
 
 void ImagePublisher::publish(const std::shared_ptr<dai::ADatatype>& data) {
     if(rclcpp::ok()) {
-        auto img = convertData(data);
-        publish(img);
+        try {
+            auto img = convertData(data);
+            publish(img);
+        } catch(const std::exception& error) {
+            RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 5000, "Dropping invalid image: %s", error.what());
+        }
     }
 }
 }  // namespace sensor_helpers
