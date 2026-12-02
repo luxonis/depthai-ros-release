@@ -1,0 +1,11 @@
+ros-lyrical-depthai-descriptions (3.5.0-1trixie) trixie; urgency=high
+
+  * Add a board-derived camera and IMU model catalog, including OAK-4 mappings, with URDF generation and comparison tools.
+  * Separate sensor geometry from visual meshes while preserving legacy poses, model selection and optional frame aliases.
+  * Share model, custom Xacro and IMU selection with the bridge; expose TF prefixes and optical/native IMU frames.
+  * Isolate description arguments between camera launches and reject nonfinite mounting poses and URDF origins.
+  * Add an RViz model gallery and an IMU coordinate diagnostic.
+
+ -- "Aljaž Sebastjan Ahtik" <sebastjan.ahtik@luxonis.com>  Tue, 01 Dec 2026 23:00:00 -0000
+
+
