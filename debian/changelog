@@ -1,0 +1,11 @@
+ros-lyrical-depthai-filters (3.5.0-1resolute) resolute; urgency=high
+
+  * Publish WLS depth as 16UC1 millimetres with configurable disparity_scale; handle invalid depths and rotated stereo baselines.
+  * Enable the WLS launch example, fix rectified topic routing, and expose disparity scaling.
+  * Validate feature coordinates before depth lookup and stamp 3D feature clouds with the source depth timestamp.
+  * Fix the feature-tracker example height for RVC4.
+  * Update message_filters headers and subscriber QoS, support both cv_bridge header layouts, and install headers under a package-specific include directory.
+
+ -- "Aljaž Sebastjan Ahtik" <sebastjan.ahtik@luxonis.com>  Tue, 01 Dec 2026 23:00:00 -0000
+
+
