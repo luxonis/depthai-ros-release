@@ -116,14 +116,42 @@ class TestDriverLaunch(unittest.TestCase):
         )
 
     def test_published_imu_messages(self, proc_output):
-        self.testHelper.testIncomingMessages(Imu, "/oak/imu/data_raw")
+        # RVC4 fusion initialization can exceed the five-second image timeout.
+        self.assertTrue(self.testHelper.testIncomingMessages(Imu, "/oak/imu/data", timeout=30))
 
     def test_stop_start_camera(self, proc_output):
         self.assertTrue(self.testHelper.testTriggerService("/oak/stop_driver"))
         proc_output.assertWaitFor("Driver stopped!", timeout=10.0, stream="stderr")
 
-        self.assertTrue(self.testHelper.testTriggerService("/oak/start_driver"))
+        # Both saves must respond with a failure instead of crashing or timing
+        # out when their device-dependent operations cannot run after stop().
+        for service in ("save_pipeline", "save_calibration"):
+            client = self.node.create_client(Trigger, "/oak/" + service)
+            try:
+                self.assertTrue(client.wait_for_service(timeout_sec=5.0))
+                future = client.call_async(Trigger.Request())
+                rclpy.spin_until_future_complete(self.node, future, timeout_sec=5.0)
+                self.assertTrue(future.done(), service + " did not respond")
+                response = future.result()
+                self.assertFalse(response.success)
+                self.assertIn("not connected", response.message)
+            finally:
+                self.node.destroy_client(client)
+
+        # A stopped driver stages parameter changes without touching closed SDK
+        # objects. The staged value must survive reconfiguration on start.
+        client = self.node.create_client(SetParameters, "/oak/set_parameters")
+        future = client.call_async(SetParameters.Request(parameters=[Parameter(
+            name="rgb.r_iso", value=ParameterValue(type=ParameterType.PARAMETER_INTEGER, integer_value=400))]))
+        rclpy.spin_until_future_complete(self.node, future, timeout_sec=5)
+        self.assertTrue(future.done())
+        self.assertTrue(future.result().results[0].successful)
+        self.node.destroy_client(client)
+
+        self.assertTrue(self.testHelper.testTriggerService("/oak/start_driver", timeout=15))
         proc_output.assertWaitFor("Driver ready!", timeout=10.0, stream="stderr")
+        self.assertEqual(self.testHelper.getParameter("rgb.r_iso").integer_value, 400)
+        self.assertTrue(self.testHelper.testIncomingMessages(Image, "/oak/rgb/image_raw", min_messages=5, timeout=15))
 
     def test_save_calibration(self, proc_output):
         self.assertTrue(self.testHelper.testTriggerService("/oak/save_calibration"))
