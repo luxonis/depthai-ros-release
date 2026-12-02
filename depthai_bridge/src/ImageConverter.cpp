@@ -1,51 +1,42 @@
-
 #include "depthai_bridge/ImageConverter.hpp"
 
-#include "depthai-shared/datatype/RawEncodedFrame.hpp"
+#include <stdexcept>
+
+#if __has_include("cv_bridge/cv_bridge.hpp")
+    #include "cv_bridge/cv_bridge.hpp"
+#else
+    #include "cv_bridge/cv_bridge.h"
+#endif
 #include "depthai/pipeline/datatype/EncodedFrame.hpp"
 #include "depthai_bridge/depthaiUtility.hpp"
+#include "ffmpeg_image_transport_msgs/msg/ffmpeg_packet.hpp"
 #include "opencv2/calib3d.hpp"
 #include "opencv2/imgcodecs.hpp"
 #include "sensor_msgs/image_encodings.hpp"
 
-namespace dai {
+namespace depthai_bridge {
 
-namespace ros {
+std::unordered_map<dai::ImgFrame::Type, std::string> ImageConverter::encodingEnumMap = {{dai::ImgFrame::Type::YUV422i, "yuv422"},
+                                                                                        {dai::ImgFrame::Type::RGBA8888, "rgba8"},
+                                                                                        {dai::ImgFrame::Type::RGB888i, "rgb8"},
+                                                                                        {dai::ImgFrame::Type::BGR888i, "bgr8"},
+                                                                                        {dai::ImgFrame::Type::GRAY8, "mono8"},
+                                                                                        {dai::ImgFrame::Type::RAW8, "mono8"},
+                                                                                        {dai::ImgFrame::Type::RAW16, "16UC1"},
+                                                                                        {dai::ImgFrame::Type::YUV420p, "YUV420"},
+                                                                                        {dai::ImgFrame::Type::GRAYF16, "32FC1"}};
+std::unordered_map<dai::ImgFrame::Type, std::string> ImageConverter::planarEncodingEnumMap = {
+    {dai::ImgFrame::Type::BGR888p, "rgb8"},  // 3_1_bgr8 represents 3 planes/channels and 1 byte per pixel in BGR format
+    {dai::ImgFrame::Type::RGB888p, "rgb8"},
+    {dai::ImgFrame::Type::NV12, "rgb8"},
+    {dai::ImgFrame::Type::YUV420p, "rgb8"}};
 
-std::unordered_map<dai::RawImgFrame::Type, std::string> ImageConverter::encodingEnumMap = {{dai::RawImgFrame::Type::YUV422i, "yuv422"},
-                                                                                           {dai::RawImgFrame::Type::RGBA8888, "rgba8"},
-                                                                                           {dai::RawImgFrame::Type::RGB888i, "rgb8"},
-                                                                                           {dai::RawImgFrame::Type::BGR888i, "bgr8"},
-                                                                                           {dai::RawImgFrame::Type::GRAY8, "mono8"},
-                                                                                           {dai::RawImgFrame::Type::RAW8, "mono8"},
-                                                                                           {dai::RawImgFrame::Type::RAW16, "16UC1"},
-                                                                                           {dai::RawImgFrame::Type::YUV420p, "YUV420"},
-                                                                                           {dai::RawImgFrame::Type::GRAYF16, "32FC1"}};
-// TODO(sachin) : Move Planare to encodingEnumMap and use default planar namings. And convertt those that are not supported in ROS using ImageTransport in the
-// bridge.
-std::unordered_map<dai::RawImgFrame::Type, std::string> ImageConverter::planarEncodingEnumMap = {
-    {dai::RawImgFrame::Type::BGR888p, "rgb8"},  // 3_1_bgr8 represents 3 planes/channels and 1 byte per pixel in BGR format
-    {dai::RawImgFrame::Type::RGB888p, "rgb8"},
-    {dai::RawImgFrame::Type::NV12, "rgb8"},
-    {dai::RawImgFrame::Type::YUV420p, "rgb8"}};
-
-ImageConverter::ImageConverter(bool interleaved, bool getBaseDeviceTimestamp)
-    : daiInterleaved(interleaved), steadyBaseTime(std::chrono::steady_clock::now()), getBaseDeviceTimestamp(getBaseDeviceTimestamp) {
-    rosBaseTime = rclcpp::Clock().now();
-}
-
-ImageConverter::ImageConverter(const std::string frameName, bool interleaved, bool getBaseDeviceTimestamp)
-    : frameName(frameName), daiInterleaved(interleaved), steadyBaseTime(std::chrono::steady_clock::now()), getBaseDeviceTimestamp(getBaseDeviceTimestamp) {
-    rosBaseTime = rclcpp::Clock().now();
-}
+ImageConverter::ImageConverter(const std::string& frameName, bool interleaved, bool getBaseDeviceTimestamp)
+    : BaseConverter(std::move(frameName), getBaseDeviceTimestamp), daiInterleaved(interleaved) {}
 
 ImageConverter::~ImageConverter() = default;
 
-void ImageConverter::updateRosBaseTime() {
-    updateBaseTime(steadyBaseTime, rosBaseTime, totalNsChange);
-}
-
-void ImageConverter::convertFromBitstream(dai::RawImgFrame::Type srcType) {
+void ImageConverter::convertFromBitstream(dai::ImgFrame::Type srcType) {
     fromBitstream = true;
     this->srcType = srcType;
 }
@@ -73,54 +64,42 @@ void ImageConverter::setFFMPEGEncoding(const std::string& encoding) {
     ffmpegEncoding = encoding;
 }
 
-ImageMsgs::Image ImageConverter::toRosMsgRawPtr(std::shared_ptr<dai::ImgFrame> inData, const sensor_msgs::msg::CameraInfo& info) {
-    if(updateRosBaseTimeOnToRosMsg) {
-        updateRosBaseTime();
-    }
-    std::chrono::_V2::steady_clock::time_point tstamp;
-    if(getBaseDeviceTimestamp)
-        if(addExpOffset)
-            tstamp = inData->getTimestampDevice(expOffset);
-        else
-            tstamp = inData->getTimestampDevice();
-    else if(addExpOffset)
-        tstamp = inData->getTimestamp(expOffset);
-    else
-        tstamp = inData->getTimestamp();
+ImageMsgs::Image ImageConverter::toRosMsgRawPtr(std::shared_ptr<dai::EncodedFrame> inData, const sensor_msgs::msg::CameraInfo& info) {
     ImageMsgs::Image outImageMsg;
-    StdMsgs::Header header;
-    header.frame_id = frameName;
-
-    header.stamp = getFrameTime(rosBaseTime, steadyBaseTime, tstamp);
+    StdMsgs::Header header = getRosHeader(inData, addExpOffset, expOffset);
+    outImageMsg.header = header;
 
     if(fromBitstream) {
+        if(inData->getProfile() != dai::EncodedFrame::Profile::JPEG) {
+            throw std::invalid_argument("Raw video decoding is unsupported; publish H264/H265 as FFmpeg packets or use MJPEG");
+        }
         std::string encoding;
         int decodeFlags;
-        int channels;
         cv::Mat output;
         switch(srcType) {
-            case dai::RawImgFrame::Type::BGR888i: {
+            case dai::ImgFrame::Type::BGR888i: {
                 encoding = sensor_msgs::image_encodings::BGR8;
                 decodeFlags = cv::IMREAD_COLOR;
-                channels = CV_8UC3;
                 break;
             }
-            case dai::RawImgFrame::Type::RGB888i: {
+            case dai::ImgFrame::Type::NV12: {
+                encoding = sensor_msgs::image_encodings::BGR8;
+                decodeFlags = cv::IMREAD_COLOR;
+                break;
+            }
+            case dai::ImgFrame::Type::RGB888i: {
                 encoding = sensor_msgs::image_encodings::RGB8;
                 decodeFlags = cv::IMREAD_COLOR;
-                channels = CV_8UC3;
                 break;
             }
-            case dai::RawImgFrame::Type::GRAY8: {
+            case dai::ImgFrame::Type::GRAY8: {
                 encoding = sensor_msgs::image_encodings::MONO8;
                 decodeFlags = cv::IMREAD_GRAYSCALE;
-                channels = CV_8UC1;
                 break;
             }
-            case dai::RawImgFrame::Type::RAW8: {
-                encoding = sensor_msgs::image_encodings::TYPE_16UC1;
-                decodeFlags = cv::IMREAD_ANYDEPTH;
-                channels = CV_16UC1;
+            case dai::ImgFrame::Type::RAW8: {
+                encoding = dispToDepth ? sensor_msgs::image_encodings::TYPE_16UC1 : sensor_msgs::image_encodings::MONO8;
+                decodeFlags = cv::IMREAD_GRAYSCALE;
                 break;
             }
             default: {
@@ -129,7 +108,11 @@ ImageMsgs::Image ImageConverter::toRosMsgRawPtr(std::shared_ptr<dai::ImgFrame> i
             }
         }
 
-        output = cv::imdecode(cv::Mat(inData->getData()), decodeFlags);
+        // Encoded bytes are always an 8-bit byte stream, independent of the
+        // decoded image's channel count or depth representation.
+        output = cv::imdecode(cv::Mat(1, inData->getData().size(), CV_8UC1, inData->getData().data()), decodeFlags);
+        if(output.empty()) throw std::runtime_error("Failed to decode MJPEG frame");
+        if(srcType == dai::ImgFrame::Type::RGB888i) cv::cvtColor(output, output, cv::COLOR_BGR2RGB);
 
         // converting disparity
         if(dispToDepth) {
@@ -145,69 +128,65 @@ ImageMsgs::Image ImageConverter::toRosMsgRawPtr(std::shared_ptr<dai::ImgFrame> i
             output = depthOut.clone();
         }
         cv_bridge::CvImage(header, encoding, output).toImageMsg(outImageMsg);
-        return outImageMsg;
     }
+    return outImageMsg;
+}
+
+ImageMsgs::Image ImageConverter::toRosMsgRawPtr(std::shared_ptr<dai::ImgFrame> inData, const sensor_msgs::msg::CameraInfo& info) {
+    ImageMsgs::Image outImageMsg;
+    StdMsgs::Header header = getRosHeader(inData, addExpOffset, expOffset);
+    outImageMsg.header = header;
 
     if(planarEncodingEnumMap.find(inData->getType()) != planarEncodingEnumMap.end()) {
-        // cv::Mat inImg = inData->getCvFrame();
         cv::Mat mat, output;
-        cv::Size size = {0, 0};
+        cv::Size size = cv::Size(inData->getWidth(), inData->getHeight());
+
         int type = 0;
         switch(inData->getType()) {
-            case dai::RawImgFrame::Type::BGR888p:
-            case dai::RawImgFrame::Type::RGB888p:
-                size = cv::Size(inData->getWidth(), inData->getHeight());
+            case dai::ImgFrame::Type::RGB888p: {
+                cv::Mat m1 = cv::Mat(size, CV_8UC1, inData->getData().data() + size.area() * 2);
+                cv::Mat m2 = cv::Mat(size, CV_8UC1, inData->getData().data() + size.area() * 1);
+                cv::Mat m3 = cv::Mat(size, CV_8UC1, inData->getData().data() + size.area() * 0);
+                cv::Mat channels[3] = {m1, m2, m3};
                 type = CV_8UC3;
-                break;
-            case dai::RawImgFrame::Type::YUV420p:
-            case dai::RawImgFrame::Type::NV12:
-                size = cv::Size(inData->getWidth(), inData->getHeight() * 3 / 2);
+                cv::merge(channels, 3, output);
+            } break;
+
+            case dai::ImgFrame::Type::BGR888p: {
+                cv::Mat m1 = cv::Mat(size, CV_8UC1, inData->getData().data() + size.area() * 0);
+                cv::Mat m2 = cv::Mat(size, CV_8UC1, inData->getData().data() + size.area() * 1);
+                cv::Mat m3 = cv::Mat(size, CV_8UC1, inData->getData().data() + size.area() * 2);
+                cv::Mat channels[3] = {m1, m2, m3};
+                type = CV_8UC3;
+                cv::merge(channels, 3, output);
+            } break;
+
+            case dai::ImgFrame::Type::YUV420p:
                 type = CV_8UC1;
-                break;
 
-            default:
-                std::runtime_error("Invalid dataType inputs..");
-                break;
-        }
-        mat = cv::Mat(size, type, inData->getData().data());
-
-        switch(inData->getType()) {
-            case dai::RawImgFrame::Type::RGB888p: {
-                cv::Size s(inData->getWidth(), inData->getHeight());
-                cv::Mat m1 = cv::Mat(s, CV_8UC1, inData->getData().data() + s.area() * 2);
-                cv::Mat m2 = cv::Mat(s, CV_8UC1, inData->getData().data() + s.area() * 1);
-                cv::Mat m3 = cv::Mat(s, CV_8UC1, inData->getData().data() + s.area() * 0);
-                cv::Mat channels[3] = {m1, m2, m3};
-                cv::merge(channels, 3, output);
-            } break;
-
-            case dai::RawImgFrame::Type::BGR888p: {
-                cv::Size s(inData->getWidth(), inData->getHeight());
-                cv::Mat m1 = cv::Mat(s, CV_8UC1, inData->getData().data() + s.area() * 0);
-                cv::Mat m2 = cv::Mat(s, CV_8UC1, inData->getData().data() + s.area() * 1);
-                cv::Mat m3 = cv::Mat(s, CV_8UC1, inData->getData().data() + s.area() * 2);
-                cv::Mat channels[3] = {m1, m2, m3};
-                cv::merge(channels, 3, output);
-            } break;
-
-            case dai::RawImgFrame::Type::YUV420p:
+                size = cv::Size(inData->getWidth(), inData->getHeight() * 3 / 2);
+                mat = cv::Mat(size, type, inData->getData().data());
                 cv::cvtColor(mat, output, cv::ColorConversionCodes::COLOR_YUV2BGR_IYUV);
                 break;
 
-            case dai::RawImgFrame::Type::NV12:
-                cv::cvtColor(mat, output, cv::ColorConversionCodes::COLOR_YUV2BGR_NV12);
+            case dai::ImgFrame::Type::NV12: {
+                type = CV_8UC1;
+                int step = inData->getStride();
+                cv::Mat frameY(size, type, inData->getData().data(), step);
+                cv::Mat frameUV(size / 2, type, inData->getData().data() + inData->getPlaneStride(), step);
+                cv::cvtColorTwoPlane(frameY, frameUV, output, cv::ColorConversionCodes::COLOR_YUV2BGR_NV12);
                 break;
+            } break;
 
             default:
-                output = mat.clone();
+                output = cv::Mat(size, type, inData->getData().data());
                 break;
         }
         cv_bridge::CvImage(header, sensor_msgs::image_encodings::BGR8, output).toImageMsg(outImageMsg);
 
     } else if(encodingEnumMap.find(inData->getType()) != encodingEnumMap.end()) {
-        // copying the data to ros msg
         outImageMsg.header = header;
-        if(inData->getType() == dai::RawImgFrame::Type::GRAYF16) {
+        if(inData->getType() == dai::ImgFrame::Type::GRAYF16) {
             // we need to convert from FP16 to FP32
             cv::Mat mat = cv::Mat(inData->getHeight(), inData->getWidth(), CV_16F, inData->getData().data());
             cv::Mat frameFp32(inData->getHeight(), inData->getWidth(), CV_32F);
@@ -218,93 +197,55 @@ ImageMsgs::Image ImageConverter::toRosMsgRawPtr(std::shared_ptr<dai::ImgFrame> i
             outImageMsg.encoding = temp_str;
             outImageMsg.height = inData->getHeight();
             outImageMsg.width = inData->getWidth();
-            outImageMsg.step = inData->getData().size() / inData->getHeight();
+            outImageMsg.step = inData->getStride();
             if(outImageMsg.encoding == "16UC1" || outImageMsg.encoding == "32FC1")
                 outImageMsg.is_bigendian = false;
             else
                 outImageMsg.is_bigendian = true;
 
-            size_t size = inData->getData().size();
-            outImageMsg.data.reserve(size);
-            outImageMsg.data = std::move(inData->getData());
+            const size_t size = size_t(outImageMsg.step) * outImageMsg.height;
+            if(size > inData->getData().size()) throw std::runtime_error("Image buffer is smaller than stride * height");
+            outImageMsg.data.assign(inData->getData().begin(), inData->getData().begin() + size);
         }
     }
     return outImageMsg;
 }
-std::chrono::time_point<std::chrono::steady_clock, std::chrono::steady_clock::duration> getOffsetTimestamp(
-    std::chrono::time_point<std::chrono::steady_clock, std::chrono::steady_clock::duration> ts,
-    CameraExposureOffset offset,
-    std::chrono::microseconds expTime) {
-    switch(offset) {
-        case CameraExposureOffset::START:
-            return ts - expTime;
-        case CameraExposureOffset::MIDDLE:
-            return ts - expTime / 2;
-        case CameraExposureOffset::END:
-        default:
-            return ts;
-    }
-}
 
-ImageMsgs::CompressedImage ImageConverter::toRosCompressedMsg(std::shared_ptr<dai::ImgFrame> inData) {
-    if(updateRosBaseTimeOnToRosMsg) {
-        updateRosBaseTime();
-    }
-    std::chrono::_V2::steady_clock::time_point tstamp;
-    if(getBaseDeviceTimestamp)
-        if(addExpOffset)
-            tstamp = getOffsetTimestamp(inData->getTimestampDevice(), expOffset, inData->getExposureTime());
-        else
-            tstamp = inData->getTimestampDevice();
-    else if(addExpOffset)
-        tstamp = getOffsetTimestamp(inData->getTimestamp(), expOffset, inData->getExposureTime());
-    else
-        tstamp = inData->getTimestamp();
-
+void ImageConverter::toRosCompressedMsg(std::shared_ptr<dai::EncodedFrame> inData, std::deque<ImageMsgs::CompressedImage>& outImageMsgs) {
     ImageMsgs::CompressedImage outImageMsg;
-    StdMsgs::Header header;
-    header.frame_id = frameName;
-    header.stamp = getFrameTime(rosBaseTime, steadyBaseTime, tstamp);
+    StdMsgs::Header header = getRosHeader(inData, addExpOffset, expOffset);
 
     outImageMsg.header = header;
     outImageMsg.format = "jpeg";
-    outImageMsg.data = inData->getData();
-    return outImageMsg;
+    outImageMsg.data.reserve(inData->getData().size());
+    outImageMsg.data.assign(inData->getData().begin(), inData->getData().end());
+    outImageMsgs.push_back(outImageMsg);
 }
 
-FFMPEGMsgs::FFMPEGPacket ImageConverter::toRosFFMPEGPacket(std::shared_ptr<dai::EncodedFrame> inData) {
-    if(updateRosBaseTimeOnToRosMsg) {
-        updateRosBaseTime();
-    }
-    std::chrono::_V2::steady_clock::time_point tstamp;
-    if(getBaseDeviceTimestamp)
-        if(addExpOffset)
-            tstamp = getOffsetTimestamp(inData->getTimestampDevice(), expOffset, inData->getExposureTime());
-        else
-            tstamp = inData->getTimestampDevice();
-    else if(addExpOffset)
-        tstamp = getOffsetTimestamp(inData->getTimestamp(), expOffset, inData->getExposureTime());
-    else
-        tstamp = inData->getTimestamp();
-
+void ImageConverter::toRosFFMPEGPacket(std::shared_ptr<dai::EncodedFrame> inData, std::deque<FFMPEGMsgs::FFMPEGPacket>& outImageMsgs) {
     FFMPEGMsgs::FFMPEGPacket outFrameMsg;
-    StdMsgs::Header header;
-    header.frame_id = frameName;
-    header.stamp = getFrameTime(rosBaseTime, steadyBaseTime, tstamp);
+    StdMsgs::Header header = getRosHeader(inData, addExpOffset, expOffset);
     outFrameMsg.header = header;
     auto ft = inData->getFrameType();
 
-    outFrameMsg.width = camWidth;
-    outFrameMsg.height = camHeight;
+    outFrameMsg.width = inData->getWidth();
+    outFrameMsg.height = inData->getHeight();
     outFrameMsg.encoding = ffmpegEncoding;
-    outFrameMsg.pts = header.stamp.sec * 1000000000 + header.stamp.nanosec;  // in nanoseconds
-    outFrameMsg.flags = (int)(ft == RawEncodedFrame::FrameType::I);
+    outFrameMsg.pts = static_cast<uint64_t>(header.stamp.sec) * 1000000000ULL + header.stamp.nanosec;
+    outFrameMsg.flags = (int)(ft == dai::EncodedFrame::FrameType::I);
     outFrameMsg.is_bigendian = false;
-    outFrameMsg.data = inData->getData();
+    outFrameMsg.data.reserve(inData->getData().size());
+    outFrameMsg.data.assign(inData->getData().begin(), inData->getData().end());
 
-    return outFrameMsg;
+    outImageMsgs.push_back(outFrameMsg);
 }
 void ImageConverter::toRosMsg(std::shared_ptr<dai::ImgFrame> inData, std::deque<ImageMsgs::Image>& outImageMsgs) {
+    auto outImageMsg = toRosMsgRawPtr(inData);
+    outImageMsgs.push_back(outImageMsg);
+    return;
+}
+
+void ImageConverter::toRosMsg(std::shared_ptr<dai::EncodedFrame> inData, std::deque<ImageMsgs::Image>& outImageMsgs) {
     auto outImageMsg = toRosMsgRawPtr(inData);
     outImageMsgs.push_back(outImageMsg);
     return;
@@ -318,9 +259,9 @@ ImagePtr ImageConverter::toRosMsgPtr(std::shared_ptr<dai::ImgFrame> inData) {
 }
 
 void ImageConverter::toDaiMsg(const ImageMsgs::Image& inMsg, dai::ImgFrame& outData) {
-    std::unordered_map<dai::RawImgFrame::Type, std::string>::iterator revEncodingIter;
+    std::unordered_map<dai::ImgFrame::Type, std::string>::iterator revEncodingIter;
     if(daiInterleaved) {
-        revEncodingIter = std::find_if(encodingEnumMap.begin(), encodingEnumMap.end(), [&](const std::pair<dai::RawImgFrame::Type, std::string>& pair) {
+        revEncodingIter = std::find_if(encodingEnumMap.begin(), encodingEnumMap.end(), [&](const std::pair<dai::ImgFrame::Type, std::string>& pair) {
             return pair.second == inMsg.encoding;
         });
         if(revEncodingIter == encodingEnumMap.end())
@@ -330,7 +271,7 @@ void ImageConverter::toDaiMsg(const ImageMsgs::Image& inMsg, dai::ImgFrame& outD
 
         outData.setData(inMsg.data);
     } else {
-        revEncodingIter = std::find_if(encodingEnumMap.begin(), encodingEnumMap.end(), [&](const std::pair<dai::RawImgFrame::Type, std::string>& pair) {
+        revEncodingIter = std::find_if(encodingEnumMap.begin(), encodingEnumMap.end(), [&](const std::pair<dai::ImgFrame::Type, std::string>& pair) {
             return pair.second.find(inMsg.encoding) != std::string::npos;
         });
 
@@ -345,19 +286,6 @@ void ImageConverter::toDaiMsg(const ImageMsgs::Image& inMsg, dai::ImgFrame& outD
         outData.setData(opData);
     }
 
-    /** FIXME(sachin) : is this time convertion correct ???
-     * Print the original time and ros time in seconds in
-     * ImageFrame::toRosMsg(std::shared_ptr<dai::ImgFrame> inData,
-     *ImageMsgs::Image& opMsg) to cross verify..
-     **/
-    /* #ifdef IS_ROS2
-          TimePoint ts(std::chrono::seconds((int)inMsg.header.stamp.seconds ()) + std::chrono::nanoseconds(inMsg.header.stamp.nanoseconds()));
-      #else
-          TimePoint ts(std::chrono::seconds((int)inMsg.header.stamp.toSec()) + std::chrono::nanoseconds(inMsg.header.stamp.toNSec()));
-      #endif
-
-      outData.setTimestamp(ts);
-      outData.setSequenceNum(inMsg.header.seq); */
     outData.setWidth(inMsg.width);
     outData.setHeight(inMsg.height);
     outData.setType(revEncodingIter->first);
@@ -367,16 +295,9 @@ void ImageConverter::planarToInterleaved(const std::vector<uint8_t>& srcData, st
     if(numPlanes == 3) {
         // optimization (cache)
         for(int i = 0; i < w * h; i++) {
-            uint8_t b = srcData.data()[i + w * h * 0];
-            destData[i * 3 + 0] = b;
-        }
-        for(int i = 0; i < w * h; i++) {
-            uint8_t g = srcData.data()[i + w * h * 1];
-            destData[i * 3 + 1] = g;
-        }
-        for(int i = 0; i < w * h; i++) {
-            uint8_t r = srcData.data()[i + w * h * 2];
-            destData[i * 3 + 2] = r;
+            destData[i * 3 + 0] = srcData.data()[i + w * h * 0];
+            destData[i * 3 + 1] = srcData.data()[i + w * h * 1];
+            destData[i * 3 + 2] = srcData.data()[i + w * h * 2];
         }
     } else {
         throw std::runtime_error(
@@ -398,14 +319,6 @@ void ImageConverter::interleavedToPlanar(const std::vector<uint8_t>& srcData, st
             destData[i + w * h * 1] = g;
             destData[i + w * h * 2] = r;
         }
-        // for(int i = 0; i < w*h; i++) {
-        //     uint8_t g = srcData.data()[i + w*h * 1];
-        //     destData[i*3+1] = g;
-        // }
-        // for(int i = 0; i < w*h; i++) {
-        //     uint8_t r = srcData.data()[i + w*h * 2];
-        //     destData[i*3+2] = r;
-        // }
     } else {
         throw std::runtime_error(
             "If you encounter the scenario where you need this "
@@ -420,13 +333,74 @@ cv::Mat ImageConverter::rosMsgtoCvMat(ImageMsgs::Image& inMsg) {
         cv::Mat nv_frame(inMsg.height * 3 / 2, inMsg.width, CV_8UC1, inMsg.data.data());
         cv::cvtColor(nv_frame, rgb, cv::COLOR_YUV2BGR_NV12);
         return rgb;
-    } else {
-        throw std::runtime_error("This frature is still WIP");
+    } else if(inMsg.encoding == "yuv420p") {
+        cv::Mat yuv_frame(inMsg.height * 3 / 2, inMsg.width, CV_8UC1, inMsg.data.data());
+        cv::cvtColor(yuv_frame, rgb, cv::COLOR_YUV2BGR_IYUV);
         return rgb;
+    } else if(inMsg.encoding == "rgb8") {
+        cv::Mat rgb_frame(inMsg.height, inMsg.width, CV_8UC3, inMsg.data.data());
+        cv::cvtColor(rgb_frame, rgb, cv::COLOR_RGB2BGR);
+        return rgb;
+    } else if(inMsg.encoding == "bgr8") {
+        cv::Mat bgr_frame(inMsg.height, inMsg.width, CV_8UC3, inMsg.data.data());
+        return bgr_frame;
+    } else {
+        throw std::runtime_error("Unsupported encoding");
     }
 }
-ImageMsgs::CameraInfo ImageConverter::calibrationToCameraInfo(
-    dai::CalibrationHandler calibHandler, dai::CameraBoardSocket cameraId, int width, int height, Point2f topLeftPixelId, Point2f bottomRightPixelId) {
+
+sensor_msgs::msg::CameraInfo ImageConverter::generateCameraInfo(std::shared_ptr<dai::ImgFrame> imgFrame) const {
+    auto info = transformationToCameraInfo(imgFrame->transformation, camInfo);
+    // The frame can include alignment padding beyond the transformation's logical size.
+    info.width = imgFrame->getWidth();
+    info.height = imgFrame->getHeight();
+    return info;
+}
+
+sensor_msgs::msg::CameraInfo ImageConverter::generateCameraInfo(std::shared_ptr<dai::EncodedFrame> imgFrame) const {
+    return transformationToCameraInfo(imgFrame->transformation, camInfo);
+}
+
+sensor_msgs::msg::CameraInfo ImageConverter::transformationToCameraInfo(const dai::ImgTransformation& transformation,
+                                                                        const sensor_msgs::msg::CameraInfo& initialInfo) {
+    sensor_msgs::msg::CameraInfo info;
+    info.width = transformation.getSize().first;
+    info.height = transformation.getSize().second;
+    const auto intrinsics = transformation.getIntrinsicMatrix();
+    for(size_t i = 0; i < 3; ++i) {
+        for(size_t j = 0; j < 3; ++j) {
+            info.k[i * 3 + j] = intrinsics[i][j];
+            info.p[i * 4 + j] = intrinsics[i][j];
+        }
+        info.r[i * 3 + i] = 1.0;
+    }
+    info.distortion_model = transformation.getDistortionModel() == dai::CameraModel::Fisheye ? "equidistant" : "rational_polynomial";
+    const auto distortion = transformation.getDistortionCoefficients();
+    info.d.assign(distortion.begin(), distortion.end());
+
+    // A frame's pose can target any camera; it does not identify the stereo reference.
+    // Retain the configured stereo baseline, but project it with this frame's intrinsics.
+    if(initialInfo.p[0] != 0.0) {
+        const double tx = initialInfo.p[3] / initialInfo.p[0];
+        for(size_t i = 0; i < 3; ++i) {
+            info.p[i * 4 + 3] += intrinsics[i][0] * tx;
+        }
+    }
+    if(initialInfo.p[5] != 0.0) {
+        const double ty = initialInfo.p[7] / initialInfo.p[5];
+        for(size_t i = 0; i < 3; ++i) {
+            info.p[i * 4 + 3] += intrinsics[i][1] * ty;
+        }
+    }
+    return info;
+}
+
+ImageMsgs::CameraInfo ImageConverter::calibrationToCameraInfo(dai::CalibrationHandler calibHandler,
+                                                              dai::CameraBoardSocket cameraId,
+                                                              int width,
+                                                              int height,
+                                                              dai::Point2f topLeftPixelId,
+                                                              dai::Point2f bottomRightPixelId) {
     std::vector<std::vector<float>> camIntrinsics, rectifiedRotation;
     std::vector<float> distCoeffs;
     std::vector<double> flatIntrinsics, distCoeffsDouble;
@@ -446,8 +420,6 @@ ImageMsgs::CameraInfo ImageConverter::calibrationToCameraInfo(
         cameraData.height = static_cast<uint32_t>(height);
     }
 
-    camWidth = cameraData.width;
-    camHeight = cameraData.height;
     camIntrinsics = calibHandler.getCameraIntrinsics(cameraId, cameraData.width, cameraData.height, topLeftPixelId, bottomRightPixelId);
 
     flatIntrinsics.resize(9);
@@ -468,9 +440,13 @@ ImageMsgs::CameraInfo ImageConverter::calibrationToCameraInfo(
 
     distCoeffs = calibHandler.getDistortionCoefficients(cameraId);
 
-    for(size_t i = 0; i < 8; i++) {
-        distortions.push_back(static_cast<double>(distCoeffs[i]));
+    const bool fisheye = calibHandler.getDistortionModel(cameraId) == dai::CameraModel::Fisheye;
+    const size_t coefficientCount = fisheye ? 4 : 8;
+    if(distCoeffs.size() < coefficientCount) {
+        throw std::runtime_error("Insufficient distortion coefficients for camera calibration");
     }
+    distortions.assign(distCoeffs.begin(), distCoeffs.begin() + coefficientCount);
+    cameraData.distortion_model = fisheye ? "equidistant" : "rational_polynomial";
 
     // Setting Projection matrix if the cameras are stereo pair. Right as the first and left as the second.
     if(calibHandler.getStereoRightCameraId() != dai::CameraBoardSocket::AUTO && calibHandler.getStereoLeftCameraId() != dai::CameraBoardSocket::AUTO) {
@@ -487,7 +463,14 @@ ImageMsgs::CameraInfo ImageConverter::calibrationToCameraInfo(
                 }
                 cv::Mat distCoefficients(distCoeffs);
 
-                cv::Mat newCameraMatrix = cv::getOptimalNewCameraMatrix(cameraMatrix, distCoefficients, cv::Size(width, height), alphaScalingFactor);
+                const cv::Size imageSize(cameraData.width, cameraData.height);
+                cv::Mat newCameraMatrix;
+                if(fisheye) {
+                    cv::fisheye::estimateNewCameraMatrixForUndistortRectify(
+                        cameraMatrix, distCoefficients, imageSize, cv::Mat::eye(3, 3, CV_64F), newCameraMatrix, alphaScalingFactor);
+                } else {
+                    newCameraMatrix = cv::getOptimalNewCameraMatrix(cameraMatrix, distCoefficients, imageSize, alphaScalingFactor);
+                }
                 // Copying the contents of newCameraMatrix to stereoIntrinsics
                 for(int i = 0; i < 3; i++) {
                     for(int j = 0; j < 3; j++) {
@@ -531,9 +514,7 @@ ImageMsgs::CameraInfo ImageConverter::calibrationToCameraInfo(
             std::copy(flatRectifiedRotation.begin(), flatRectifiedRotation.end(), rotation.begin());
         }
     }
-    cameraData.distortion_model = "rational_polynomial";
-
+    camInfo = cameraData;
     return cameraData;
 }
-}  // namespace ros
-}  // namespace dai
+}  // namespace depthai_bridge
