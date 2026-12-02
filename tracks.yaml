@@ -153,14 +153,14 @@ tracks:
       :{release_inc} --os-name rhel
     - git-bloom-generate -y rosdynrpm --prefix release/:{ros_distro} :{ros_distro}
       -i :{release_inc} --require-os fedora rhel
-    devel_branch: kilted
+    devel_branch: develop
     last_release: v3.3.0-kilted
     last_version: 3.3.0
     name: depthai-ros
     patches: null
     release_inc: '1'
     release_repo_url: null
-    release_tag: v:{version}-kilted
+    release_tag: :{version}
     ros_distro: kilted
     vcs_type: git
     vcs_uri: https://github.com/luxonis/depthai-ros.git
