@@ -1,3 +1,36 @@
+## depthai-ros (lyrical) - 3.5.0-1
+
+The packages in the `depthai-ros` repository were released into the `lyrical` distro by running `/usr/bin/bloom-release --rosdistro lyrical depthai-ros` on `Wed, 02 Dec 2026 15:31:45 -0000`
+
+These packages were released:
+- `depthai-ros`
+- `depthai_bridge`
+- `depthai_descriptions`
+- `depthai_examples`
+- `depthai_filters`
+- `depthai_ros_driver`
+- `depthai_ros_msgs`
+
+These packages were explicitly ignored:
+- `depthai`
+
+Version of package(s) in repository `depthai-ros`:
+
+- upstream repository: https://github.com/luxonis/depthai-ros.git
+- release repository: https://github.com/luxonis/depthai-ros-release.git
+- rosdistro version: `3.4.0-1`
+- old version: `3.4.0-1`
+- new version: `3.5.0-1`
+
+Versions of tools used:
+
+- bloom version: `0.14.4`
+- catkin_pkg version: `1.1.1`
+- rosdep version: `0.27.0`
+- rosdistro version: `1.1.0`
+- vcstools version: `0.1.42`
+
+
 ## depthai-ros (jazzy) - 2.13.0-1
 
 The packages in the `depthai-ros` repository were released into the `jazzy` distro by running `/usr/bin/bloom-release --rosdistro jazzy depthai-ros` on `Wed, 04 Nov 2026 07:39:42 -0000`
