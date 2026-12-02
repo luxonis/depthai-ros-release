@@ -3,7 +3,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 project(
   depthai_bridge
-  VERSION 3.3.0
+  VERSION 3.5.0
   LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -11,10 +11,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(ament_index_cpp REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(camera_info_manager REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(depthai_ros_msgs REQUIRED)
-find_package(depthai CONFIG REQUIRED)
+find_package(depthai 3.12.0 CONFIG REQUIRED)
 find_package(image_transport REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -32,6 +33,7 @@ set(dependencies
     ament_index_cpp
     camera_info_manager
     cv_bridge
+    depthai
     depthai_ros_msgs
     image_transport
     rclcpp
@@ -67,6 +69,13 @@ file(
 
 add_library(${PROJECT_NAME} SHARED ${LIB_SRC})
 
+configure_file(
+  cmake/DescriptionConfig.hpp.in
+  generated/include/depthai_bridge/DescriptionConfig.hpp
+  @ONLY)
+target_include_directories(${PROJECT_NAME} PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>)
+
 target_link_libraries(
   ${PROJECT_NAME}
   PUBLIC
@@ -96,6 +105,8 @@ target_link_libraries(
 ament_export_targets(${PROJECT_NAME}Targets HAS_LIBRARY_TARGET)
 
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/generated/include/depthai_bridge/DescriptionConfig.hpp
+  DESTINATION include/${PROJECT_NAME}/depthai_bridge)
 
 install(
   TARGETS ${PROJECT_NAME}
@@ -119,7 +130,11 @@ if(BUILD_TESTING)
         target_link_libraries("${PROJECT_NAME}_${test_name}" ${PROJECT_NAME})
 
     endmacro()
+    bridge_test(output_rotation_test OutputRotationTest.cpp)
     bridge_test(disparity_converter_test DisparityConverterTest.cpp)
+    bridge_test(depthai_utility_test DepthaiUtilityTest.cpp)
+    bridge_test(description_runner_test DescriptionRunnerTest.cpp)
+    bridge_test(tf_publisher_compatibility_test TFPublisherCompatibilityTest.cpp)
     bridge_test(image_converter_test ImageConverterTest.cpp)
     bridge_test(img_det_converter_test ImgDetectionConverterTest.cpp)
     bridge_test(imu_converter_test ImuConverterTest.cpp)
